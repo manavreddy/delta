@@ -1,0 +1,6 @@
+@import "tailwindcss";
+
+@theme { --color-accent: #315c55; }
+
+body { margin: 0; min-width: 320px; background: #fcfcfa; color: #1d2927; font-family: ui-sans-serif, system-ui, sans-serif; }
+button, input { font: inherit; }

@@ -25,6 +25,10 @@ SAMPLE_PROFILE = {
 SAMPLE_PREVIOUS_ENTRY = "Yesterday I planned my portfolio pages but kept delaying applications."
 
 
+class InvalidReflectionError(RuntimeError):
+    """Sarvam 105B did not produce Delta's required reflection JSON."""
+
+
 def client_from_environment() -> SarvamAI:
     load_dotenv()
     key = os.getenv("SARVAM_API_KEY")
@@ -63,10 +67,15 @@ def transcribe_batch(client: SarvamAI, audio_path: Path) -> str:
     return transcript.strip()
 
 
-def reflection(client: SarvamAI, text: str) -> dict[str, str]:
+def reflection(
+    client: SarvamAI,
+    text: str,
+    profile: dict[str, str] | None = None,
+    previous_entry: dict[str, Any] | str | None = None,
+) -> dict[str, str]:
     prompt = {
-        "profile": SAMPLE_PROFILE,
-        "previous_entry": SAMPLE_PREVIOUS_ENTRY,
+        "profile": profile if profile is not None else SAMPLE_PROFILE,
+        "previous_entry": previous_entry if previous_entry is not None else SAMPLE_PREVIOUS_ENTRY,
         "today_entry": text,
         "instructions": (
             "Return JSON only, with exactly better, slipped, tomorrow. Each value is "
@@ -83,17 +92,22 @@ def reflection(client: SarvamAI, text: str) -> dict[str, str]:
     try:
         result = json.loads(content)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Sarvam 105B returned non-JSON content: {content}") from exc
+        raise InvalidReflectionError("Sarvam 105B returned invalid JSON.") from exc
     expected = {"better", "slipped", "tomorrow"}
     if set(result) != expected or not all(isinstance(result[key], str) for key in expected):
-        raise RuntimeError(f"Sarvam 105B returned an invalid reflection shape: {result}")
+        raise InvalidReflectionError("Sarvam 105B returned an invalid reflection shape.")
     return result
 
 
-def verdict(client: SarvamAI, text: str) -> dict[str, Any]:
+def verdict(
+    client: SarvamAI, text: str, previous_entry: dict[str, Any] | str | None = None
+) -> dict[str, Any]:
     response = client.decisions.create(
         model="sarvam-prism",
-        state={"previous_entry": SAMPLE_PREVIOUS_ENTRY, "today_entry": text},
+        state={
+            "previous_entry": previous_entry if previous_entry is not None else SAMPLE_PREVIOUS_ENTRY,
+            "today_entry": text,
+        },
         questions={
             "comparison": {
                 "type": "choice",
@@ -110,16 +124,75 @@ def verdict(client: SarvamAI, text: str) -> dict[str, Any]:
     return {"verdict": answer.choice, "score": answer.probabilities[answer.choice]}
 
 
+def pattern(client: SarvamAI, entries: list[dict[str, Any]], profile: dict[str, str]) -> str:
+    """Return one evidence-based pattern sentence across recent Delta entries."""
+    prompt = {
+        "profile": profile,
+        "entries": entries[-5:],
+        "instructions": (
+            "Return exactly one short sentence describing a repeated pattern in these entries. "
+            "Use only supplied facts; if there is no clear pattern, say 'No clear pattern yet.'"
+        ),
+    }
+    response = client.chat.completions_v2(
+        model="sarvam-105b",
+        messages=[{"role": "user", "content": json.dumps(prompt)}],
+        temperature=0.2,
+    )
+    sentence = response.choices[0].message.content.strip()
+    if not sentence:
+        raise RuntimeError("Sarvam 105B returned an empty pattern.")
+    return sentence
+
+
+def run_chain(
+    audio_path: Path,
+    profile: dict[str, str],
+    previous_entry: dict[str, Any] | str | None,
+) -> dict[str, Any]:
+    """Run Delta's transcription, reflection, and comparison chain once."""
+    client = client_from_environment()
+    transcript = transcribe(client, audio_path)
+    return {
+        "text": transcript,
+        "reflection": reflection(client, transcript, profile, previous_entry),
+        "comparison": verdict(client, transcript, previous_entry),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Delta's audio-to-reflection pipeline.")
     parser.add_argument("audio", type=Path, help="An audio recording to transcribe")
+    parser.add_argument("--profile-json", help="JSON onboarding profile (defaults to the sample profile)")
+    parser.add_argument("--working-on", help="Profile value: what the user is working on")
+    parser.add_argument("--good-day", help="Profile value: what a good day looks like")
+    parser.add_argument("--putting-off", help="Profile value: what the user is putting off")
+    parser.add_argument("--wake-time", help="Profile value: usual wake time")
+    parser.add_argument("--previous-entry", help="Text or JSON of the prior entry to compare")
+    parser.add_argument("--output", type=Path, help="Optional JSON file to save the raw response")
     args = parser.parse_args()
     if not args.audio.is_file():
         parser.error(f"Audio file not found: {args.audio}")
 
-    client = client_from_environment()
-    transcript = transcribe(client, args.audio)
-    output = {"text": transcript, "reflection": reflection(client, transcript), "comparison": verdict(client, transcript)}
+    try:
+        profile = json.loads(args.profile_json) if args.profile_json else SAMPLE_PROFILE
+        previous_entry = json.loads(args.previous_entry) if args.previous_entry and args.previous_entry.lstrip().startswith("{") else args.previous_entry
+    except json.JSONDecodeError as error:
+        parser.error(f"Invalid JSON input: {error.msg}")
+    if not isinstance(profile, dict) or not all(isinstance(value, str) for value in profile.values()):
+        parser.error("Profile must be a JSON object with string values.")
+    profile_overrides = {
+        "working_on": args.working_on,
+        "good_day": args.good_day,
+        "putting_off": args.putting_off,
+        "wake_time": args.wake_time,
+    }
+    if any(value is not None for value in profile_overrides.values()):
+        profile = {key: value or "" for key, value in profile_overrides.items()}
+    output = run_chain(args.audio, profile, previous_entry)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
