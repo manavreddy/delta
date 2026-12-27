@@ -8,8 +8,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,28 @@ SAMPLE_PREVIOUS_ENTRY = "Yesterday I planned my portfolio pages but kept delayin
 
 class InvalidReflectionError(RuntimeError):
     """Sarvam 105B did not produce Delta's required reflection JSON."""
+
+
+def normalize_quote(value: str) -> str:
+    return " ".join("".join(c for c in value.lower() if not unicodedata.category(c).startswith("P")).split())
+
+
+def quote_in_text(quote: str, text: str) -> bool:
+    normalized = normalize_quote(quote)
+    return bool(normalized) and normalized in normalize_quote(text)
+
+
+class GroundedReflection(dict):
+    def __init__(self, values: dict[str, str], quotes: dict[str, str]):
+        super().__init__(values)
+        self.quotes = quotes
+
+
+class Transcript(str):
+    def __new__(cls, text: str, language_code: str):
+        instance = super().__new__(cls, text)
+        instance.language_code = language_code
+        return instance
 
 
 def client_from_environment() -> SarvamAI:
@@ -64,7 +88,7 @@ def transcribe_batch(client: SarvamAI, audio_path: Path) -> str:
     transcript = payload.get("transcript")
     if not isinstance(transcript, str) or not transcript.strip():
         raise RuntimeError("Saaras batch output did not contain a transcript.")
-    return transcript.strip()
+    return Transcript(transcript.strip(), payload.get("language_code") or "unknown")
 
 
 def reflection(
@@ -74,29 +98,55 @@ def reflection(
     previous_entry: dict[str, Any] | str | None = None,
 ) -> dict[str, str]:
     prompt = {
-        "profile": profile if profile is not None else SAMPLE_PROFILE,
-        "previous_entry": previous_entry if previous_entry is not None else SAMPLE_PREVIOUS_ENTRY,
+        "Background: Do not copy, quote or paraphrase these lines. Use them only to understand the user's goals.": profile if profile is not None else SAMPLE_PROFILE,
+        "previous_entry": previous_entry.get("text", "") if isinstance(previous_entry, dict) else (previous_entry if previous_entry is not None else ""),
+        "previous_wished_day_context_for_slipped_only": previous_entry.get("wished_day", "") if isinstance(previous_entry, dict) else "",
         "today_entry": text,
         "instructions": (
-            "Return JSON only, with exactly better, slipped, tomorrow. Each value is "
-            "one short sentence. Personalize only from the supplied profile and entries; "
-            "do not invent facts."
+            'Return JSON with exactly better, slipped, tomorrow, each an object {"text":"...","quote":"..."}. '
+            "For every field provide an exact nonempty quote from today_entry supporting the text. "
+            "Today's transcript is the ONLY source of facts for every field. Every claim must be traceable to a phrase in today_entry. "
+            "Never invent names, numbers, times or events. Use previous_entry only to compare, never as evidence of today's events. "
+            "The previous wished day is an aspiration, not an event; use it only to contextualize slipped, never as evidence something happened. "
+            "Write the text values in English, but copy each quote verbatim in the original language. "
+            "better: in second person, under 15 words, one concrete thing actually done today that is better than yesterday. "
+            "If none is clearly better, return 'nothing clearly better today'. "
+            "slipped: one concrete thing that slipped today; if none return 'nothing slipped today'. "
+            "tomorrow: under 15 words, one concrete change the user said or implied. "
+            "Consider valued family, friends and rest alongside work, study and gym. A routine described as always normal is not better unless it is something the user had put off. "
+            "Do not reward mindless scrolling or an activity described as empty or forced."
         ),
     }
-    response = client.chat.completions_v2(
-        model="sarvam-105b",
-        messages=[{"role": "user", "content": json.dumps(prompt)}],
-        temperature=0.2,
-    )
-    content = response.choices[0].message.content
-    try:
-        result = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise InvalidReflectionError("Sarvam 105B returned invalid JSON.") from exc
-    expected = {"better", "slipped", "tomorrow"}
-    if set(result) != expected or not all(isinstance(result[key], str) for key in expected):
-        raise InvalidReflectionError("Sarvam 105B returned an invalid reflection shape.")
-    return result
+    fallbacks = {"better": "nothing clearly better today", "slipped": "nothing slipped today", "tomorrow": "no concrete change identified"}
+    failures = []
+    result = {}
+    for attempt in range(2):
+        if failures:
+            prompt["previous_failure"] = "; ".join(failures)
+        response = client.chat.completions_v2(model="sarvam-105b", messages=[{"role": "user", "content": json.dumps(prompt, ensure_ascii=False)}], temperature=0.2)
+        try:
+            result = json.loads(response.choices[0].message.content)
+        except (ValueError, TypeError):
+            result = {}
+        failures = []
+        for key, fallback in fallbacks.items():
+            item = result.get(key) if isinstance(result, dict) else None
+            if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not isinstance(item.get("quote"), str):
+                failures.append(f"{key} is missing text or quote")
+            elif item["text"].strip() == fallback and not item["quote"].strip():
+                continue
+            elif not item["text"].strip() or not quote_in_text(item["quote"], text):
+                failures.append(f"{key}: your quote {item['quote']!r} is not in the transcript")
+        if not failures:
+            break
+    values, quotes = {}, {}
+    for key, fallback in fallbacks.items():
+        item = result.get(key) if isinstance(result, dict) else None
+        if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip() and isinstance(item.get("quote"), str) and quote_in_text(item["quote"], text):
+            values[key], quotes[key] = item["text"].strip(), item["quote"]
+        else:
+            values[key], quotes[key] = fallback, ""
+    return GroundedReflection(values, quotes)
 
 
 def verdict(
@@ -111,11 +161,11 @@ def verdict(
         questions={
             "comparison": {
                 "type": "choice",
-                "instructions": "Compared with the previous entry, how did today go?",
+                "instructions": "Compare the days against the user's own normal and stated values. Meaningful family, friends or rest can make a day better, not just work, study or gym. Do not reward mindless scrolling or activities described as empty or forced. Routine alone is not improvement unless it overcomes prior avoidance.",
                 "criteria": {
-                    "better": "Today shows clearer or stronger progress toward the user's goals.",
-                    "same": "The two days show substantially similar progress.",
-                    "worse": "Today shows less progress or more avoidance than the previous day.",
+                    "better": "Today is meaningfully better in an area the user values, including social connection or rest.",
+                    "same": "The days are substantially similar relative to the user's normal and values.",
+                    "worse": "Today is meaningfully worse relative to the user's normal and values, including avoidance or mindless scrolling.",
                 },
             }
         },
@@ -124,25 +174,29 @@ def verdict(
     return {"verdict": answer.choice, "score": answer.probabilities[answer.choice]}
 
 
-def pattern(client: SarvamAI, entries: list[dict[str, Any]], profile: dict[str, str]) -> str:
-    """Return one evidence-based pattern sentence across recent Delta entries."""
-    prompt = {
-        "profile": profile,
-        "entries": entries[-5:],
-        "instructions": (
-            "Return exactly one short sentence describing a repeated pattern in these entries. "
-            "Use only supplied facts; if there is no clear pattern, say 'No clear pattern yet.'"
-        ),
-    }
-    response = client.chat.completions_v2(
-        model="sarvam-105b",
-        messages=[{"role": "user", "content": json.dumps(prompt)}],
-        temperature=0.2,
+def pattern(entries: list[dict[str, Any]]) -> str:
+    """Count explicit theme mentions in entry text, never model-generated claims."""
+    themes = (
+        r"\bgym\b|జిమ్",
+        r"\b(?:code|coding|coded)\b|కోడింగ్",
+        r"\b(?:sleep|slept|sleeping)\b|స్లీప్",
+        r"\b(?:phone|scrolling)\b|ఫోన్",
+        r"\b(?:walk|walking|walked)\b|వాక్",
+        r"\b(?:family|parents)\b|కుటుంబం",
+        r"\b(?:friend|friends)\b|స్నేహితులు",
+        r"\b(?:work|working|worked)\b|పని",
     )
-    sentence = response.choices[0].message.content.strip()
-    if not sentence:
-        raise RuntimeError("Sarvam 105B returned an empty pattern.")
-    return sentence
+    recent = entries[-5:]
+    best_count, best_word = 0, ""
+    for theme in themes:
+        mentions = [re.search(theme, str(entry.get("text", "")), re.IGNORECASE) for entry in recent]
+        count = sum(match is not None for match in mentions)
+        if count > best_count:
+            best_count = count
+            best_word = next(match.group(0) for match in mentions if match is not None)
+    if best_count < 2:
+        return "not enough entries yet"
+    return f"You mention {best_word} in {best_count} of {len(recent)} entries."
 
 
 def run_chain(

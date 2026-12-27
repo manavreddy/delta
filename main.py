@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import json
 import tempfile
-from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +21,34 @@ from scripts import pipeline
 load_dotenv()
 app = FastAPI(title="Delta")
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
-ALLOWED_AUDIO_EXTENSIONS = {".webm", ".wav", ".mp3"}
+ALLOWED_AUDIO_EXTENSIONS = {".webm", ".wav", ".mp3", ".ogg"}
+LABELS = {
+    "Today": "Today", "Trend": "Trend", "Record": "Record", "Stop": "Stop", "Listening...": "Listening...",
+    "Up to 60 seconds": "Up to 60 seconds", "Better than yesterday": "Better than yesterday", "Slipped": "Slipped", "Tomorrow": "Tomorrow",
+    "Did you do it?": "Did you do it?", "Yes": "Yes", "No": "No", "What came in the way?": "What came in the way?", "Skip": "Skip",
+    "Rate your day from 1 to 10": "Rate your day from 1 to 10", "How would you have liked today to go?": "How would you have liked today to go?",
+    "Save": "Save", "Edit my profile": "Edit my profile", "Still the same idea of a good day?": "Still the same idea of a good day?",
+    "Tomorrow’s goals": "Tomorrow’s goals", "Commit to this for tomorrow": "Commit to this for tomorrow", "Save goals": "Save goals", "Add a goal": "Add a goal",
+    "Not committed": "Not committed", "Last 7 days": "Last 7 days", "Back to today": "Back to today", "Your recent days": "Your recent days",
+    "Play reflection": "Play reflection", "Mute": "Mute", "Unmute": "Unmute", "Continue": "Continue", "Finish": "Finish", "Cancel": "Cancel",
+    "What are you working on right now?": "What are you working on right now?", "What does a good day look like for you?": "What does a good day look like for you?",
+    "What do you keep putting off?": "What do you keep putting off?", "What time do you usually wake up?": "What time do you usually wake up?",
+    "Edit a goal, then check it to commit.": "Edit a goal, then check it to commit.", "Recording your minute": "Recording your minute", "First entry": "First entry",
+    "better": "better", "same": "same", "worse": "worse", "Better": "Better", "Goal": "Goal",
+}
+
+
+def translate_entry(client: Any, language: str, reflection: dict[str, str]) -> dict[str, Any]:
+    if not language or language == "unknown" or language.lower().startswith("en"):
+        return {}
+    texts = {**{f"label:{key}": value for key, value in LABELS.items()}, **{f"reflection:{key}": reflection[key] for key in ("better", "slipped", "tomorrow")}}
+    def translate(item: tuple[str, str]) -> tuple[str, str]:
+        key, value = item
+        translated = client.text.translate(input=value, source_language_code="en-IN", target_language_code=language, model="sarvam-translate:v1")
+        return key, translated.translated_text
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        translated = dict(executor.map(translate, texts.items()))
+    return {"labels": {key: translated[f"label:{key}"] for key in LABELS}, "reflection": {key: translated[f"reflection:{key}"] for key in ("better", "slipped", "tomorrow")}}
 
 
 @app.exception_handler(storage.InvalidHandleError)
@@ -44,10 +73,84 @@ def api_error(status_code: int, message: str) -> None:
     raise HTTPException(status_code=status_code, detail=message)
 
 
+def today_ist() -> date:
+    return datetime.now(IST).date()
+
+
+def get_entry_for_update(body: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    handle, index = body.get("handle"), body.get("entry_index")
+    if not isinstance(handle, str) or type(index) is not int:
+        api_error(400, "Provide a handle and entry index.")
+    normalized = storage.sanitize_handle(handle)
+    state = storage.read_state(normalized)
+    if index < 0 or index >= len(state["entries"]):
+        api_error(404, "Entry not found.")
+    return normalized, state, state["entries"][index]
+
+
+@app.post("/goals")
+def save_goals(body: dict[str, Any]) -> dict[str, Any]:
+    handle, state, entry = get_entry_for_update(body)
+    if entry.get("date") != today_ist().isoformat():
+        api_error(400, "Goals can only be changed on the day of the entry.")
+    goals = body.get("goals")
+    if not isinstance(goals, list) or not 1 <= len(goals) <= 3:
+        api_error(400, "Provide one to three goals.")
+    cleaned = []
+    for goal in goals:
+        if not isinstance(goal, dict) or not isinstance(goal.get("text"), str) or type(goal.get("committed")) is not bool:
+            api_error(400, "Each goal needs text and a commitment checkbox.")
+        text = goal["text"].strip()
+        if len(text) > 500 or (goal["committed"] and not text):
+            api_error(400, "Committed goals need text of at most 500 characters.")
+        cleaned.append({"text": text, "committed": goal["committed"], "kept": None})
+    entry["goals"] = cleaned
+    entry["committed_goal"] = cleaned[0]["text"] if cleaned[0]["committed"] else None
+    storage.write_state(handle, state)
+    return {"entry": entry}
+
+
+@app.post("/goal-result")
+def save_goal_result(body: dict[str, Any]) -> dict[str, Any]:
+    handle, state, entry = get_entry_for_update(body)
+    if entry.get("date") != (today_ist() - timedelta(days=1)).isoformat():
+        api_error(400, "Goals can be marked only on the following day.")
+    goal_index, kept = body.get("goal_index"), body.get("kept")
+    goals = entry.get("goals", [])
+    if type(goal_index) is not int or not isinstance(goals, list) or goal_index < 0 or goal_index >= len(goals):
+        api_error(400, "Goal not found.")
+    if type(kept) is not bool or not goals[goal_index].get("committed"):
+        api_error(400, "Only a committed goal can be marked yes or no.")
+    reason = body.get("reason", "")
+    if not isinstance(reason, str) or len(reason) > 2000:
+        api_error(400, "Reason must be text of at most 2,000 characters.")
+    goals[goal_index]["kept"] = kept
+    report = {"goal": goals[goal_index]["text"], "kept": kept, "reason": "" if kept else reason.strip(), "source_entry_index": body["entry_index"], "goal_index": goal_index}
+    current = next((item for item in reversed(state["entries"]) if item.get("date") == today_ist().isoformat()), None)
+    reports = current.setdefault("goal_reports", []) if current is not None else state.setdefault("pending_goal_reports", [])
+    reports[:] = [item for item in reports if (item.get("source_entry_index"), item.get("goal_index")) != (body["entry_index"], goal_index)]
+    reports.append(report)
+    storage.write_state(handle, state)
+    return {"entry": entry}
+
+
+@app.post("/self-report")
+def save_self_report(body: dict[str, Any]) -> dict[str, Any]:
+    handle, state, entry = get_entry_for_update(body)
+    rating, wish = body.get("self_rating"), body.get("wished_day", "")
+    if type(rating) is not int or not 1 <= rating <= 10 or not isinstance(wish, str) or len(wish) > 2000:
+        api_error(400, "Provide a rating from 1 to 10 and an optional wished day.")
+    entry["self_rating"], entry["wished_day"] = rating, wish.strip()
+    storage.write_state(handle, state)
+    return {"entry": entry}
+
+
 def run_entry_pipeline(audio_path: Path, profile: dict[str, str], previous_entry: dict[str, Any] | None) -> dict[str, Any]:
     """Compose the existing pipeline functions for an API entry request."""
     client = pipeline.client_from_environment()
-    text = pipeline.transcribe(client, audio_path).strip()
+    transcript = pipeline.transcribe(client, audio_path)
+    language = getattr(transcript, "language_code", "unknown")
+    text = transcript.strip()
     if not text:
         api_error(422, "We couldn't hear any speech. Please record again.")
     try:
@@ -58,11 +161,12 @@ def run_entry_pipeline(audio_path: Path, profile: dict[str, str], previous_entry
         except pipeline.InvalidReflectionError:
             api_error(500, "Reflection service returned invalid JSON. Please try again.")
     comparison = pipeline.verdict(client, text, previous_entry) if previous_entry else {"verdict": None, "score": None}
-    return {"text": text, **reflection, **comparison}
+    translations = translate_entry(client, language, reflection)
+    return {"text": text, **reflection, **comparison, "language_code": language, "translations": translations, "_quotes": getattr(reflection, "quotes", {})}
 
 
 def compute_pattern(entries: list[dict[str, Any]], profile: dict[str, str]) -> str:
-    return pipeline.pattern(pipeline.client_from_environment(), entries[-5:], profile)
+    return pipeline.pattern(entries)
 
 
 def speak_text(text: str) -> str:
@@ -124,7 +228,7 @@ async def save_entry(handle: str = Form(...), file: UploadFile = File(...)) -> d
     normalized = storage.sanitize_handle(handle)
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED_AUDIO_EXTENSIONS:
-        api_error(400, "Upload a WebM, WAV, or MP3 audio file.")
+        api_error(400, "Upload a WebM, WAV, MP3, or OGG audio file.")
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(prefix="delta-entry-", suffix=suffix, delete=False) as temporary_file:
@@ -136,13 +240,19 @@ async def save_entry(handle: str = Form(...), file: UploadFile = File(...)) -> d
         state = storage.read_state(normalized)
         previous_entry = state["entries"][-1] if state["entries"] else None
         result = run_entry_pipeline(temporary_path, state["profile"], previous_entry)
-        entry = {"date": datetime.now(IST).date().isoformat(), **result}
+        quotes = result.pop("_quotes", {})
+        entry = {"date": today_ist().isoformat(), **result, "committed_goal": None, "self_rating": None, "wished_day": "", "goal_reports": state.pop("pending_goal_reports", [])}
         state["entries"].append(entry)
         pattern: str | None = None
         if len(state["entries"]) >= 3:
             pattern = compute_pattern(state["entries"], state["profile"])
             state["pattern"] = pattern
         storage.write_state(normalized, state)
+        audit_dir = storage.DATA_DIR / "grounding"
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        audit_path = audit_dir / f"{normalized}.jsonl"
+        with audit_path.open("a", encoding="utf-8") as audit:
+            audit.write(json.dumps({"text": entry["text"], "quotes": quotes}, ensure_ascii=False) + "\n")
         return {"entry": entry, "pattern": pattern}
     except HTTPException:
         raise

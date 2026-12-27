@@ -14,3 +14,6 @@ export const saveEntry = (handle, blob) => {
   return request("/entry", { method: "POST", body: form });
 };
 export const speak = (text) => request("/speak", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+export const saveGoals = (handle, entry_index, goals) => request("/goals", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handle, entry_index, goals }) });
+export const saveGoalResult = (handle, entry_index, goal_index, kept, reason = "") => request("/goal-result", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handle, entry_index, goal_index, kept, reason }) });
+export const saveSelfReport = (handle, entry_index, self_rating, wished_day) => request("/self-report", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handle, entry_index, self_rating, wished_day }) });
