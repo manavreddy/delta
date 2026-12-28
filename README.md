@@ -9,12 +9,12 @@ thing that improved, one thing that slipped, and one small change for tomorrow.
 2. Create `.env` with `SARVAM_API_KEY=...`.
 3. Run `uv sync`.
 
-## Run the first pipeline milestone
+## Run the standalone pipeline
 
 Record an audio file and run:
 
 ```powershell
-uv run python scripts/pipeline.py path\\to\\entry.webm
+uv run python scripts/pipeline.py path/to/entry.webm
 ```
 
 The command uses Saaras v4's documented asynchronous Batch API (required because
@@ -39,6 +39,11 @@ npm run dev
 ```
 
 Vite serves the frontend and proxies `/api` to the FastAPI server on port 8000.
+Open the URL printed by Vite (usually http://localhost:5173). The dashboard
+opens after onboarding; use **Open today's journal** to record an entry and
+manage tomorrow's goals. Server-side journal data lives in `data/` and is not
+committed. **Start again** keeps the handle and profile, but permanently clears
+the handle's saved history after two confirmations.
 
 ## API examples
 
@@ -49,4 +54,5 @@ curl -X POST http://127.0.0.1:8000/profile -H "Content-Type: application/json" -
 curl -X POST http://127.0.0.1:8000/entry -F "handle=maya" -F "file=@day.webm;type=audio/webm"
 ```
 
-Run tests with `uv run pytest`.
+Run backend tests with `uv run pytest`. Run frontend logic tests from `web/`
+with `node --test src/*.test.js`, and verify the frontend with `npm run build`.

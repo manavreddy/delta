@@ -13,34 +13,43 @@ export function goalOutcome(entry) {
   return committed.every((goal) => goal.kept === true) ? "tick" : null;
 }
 
-export default function Goals({ state, setState }) {
+export default function Goals({ state, setState, onContinue }) {
   const [draft, setDraft] = useState([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [missed, setMissed] = useState(null);
-  const [reason, setReason] = useState("");
+  const [answers, setAnswers] = useState({});
+  const [reasons, setReasons] = useState({});
+  const [resultsSaved, setResultsSaved] = useState(false);
   const latestIndex = state.entries.length - 1;
   const latest = state.entries[latestIndex];
-  const yesterdayIndex = state.entries.findLastIndex((entry) => entry.date === istDate(-1));
+  const yesterdayIndex = state.entries.findLastIndex((entry) => (entry.goal_date || entry.date) === istDate(-1) && entry.goals?.some((goal) => goal.committed));
   const yesterday = state.entries[yesterdayIndex];
   useEffect(() => {
     if (latest) setDraft(latest.goals?.map(({ text, committed }) => ({ text, committed })) || [{ text: latest.committed_goal || latest.tomorrow || "", committed: Boolean(latest.committed_goal) }]);
   }, [latestIndex, latest]);
+  useEffect(() => {
+    const values = {};
+    (yesterday?.goals || []).forEach((goal, index) => { if (goal.committed && typeof goal.kept === "boolean") values[index] = goal.kept; });
+    setAnswers(values); setReasons({}); setResultsSaved(false);
+  }, [yesterdayIndex, yesterday]);
   const updateEntry = (index, entry) => setState((old) => ({ ...old, entries: old.entries.map((item, i) => i === index ? entry : item) }));
   const save = async () => {
     setBusy(true); setError("");
-    try { const response = await saveGoals(localStorage.getItem("delta-handle"), latestIndex, draft); updateEntry(latestIndex, response.entry); }
+    try { const response = await saveGoals(localStorage.getItem("delta-handle"), latestIndex, draft); updateEntry(latestIndex, response.entry); onContinue(); }
     catch (err) { setError(err.message); } finally { setBusy(false); }
   };
-  const mark = async (index, kept, explanation = "") => {
-    setBusy(true); setError("");
-    try { const handle = localStorage.getItem("delta-handle"); await saveGoalResult(handle, yesterdayIndex, index, kept, explanation); setState(await getState(handle)); setMissed(null); setReason(""); }
-    catch (err) { setError(err.message); } finally { setBusy(false); }
+  const submitResults = async () => {
+    setBusy(true); setError(""); setResultsSaved(false);
+    try {
+      const handle = localStorage.getItem("delta-handle");
+      for (const [index, kept] of Object.entries(answers)) await saveGoalResult(handle, yesterdayIndex, Number(index), kept, reasons[index] || "");
+      setState(await getState(handle)); setResultsSaved(true);
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
-  const yesterdayGoals = yesterday?.goals || (yesterday?.tomorrow ? [{ text: yesterday.committed_goal || yesterday.tomorrow, committed: Boolean(yesterday.committed_goal), kept: null }] : []);
+  const yesterdayGoals = (yesterday?.goals || []).map((goal, index) => ({ ...goal, index })).filter((goal) => goal.committed);
   return <>
-    {yesterday && <section className="mt-8 rounded-xl border border-stone-200 bg-white p-5"><h2 className="font-medium"><Label>Did you do it?</Label></h2>{yesterdayGoals.map((goal, index) => <div key={index} className="mt-4"><p className="text-sm">{goal.text}</p>{goal.committed ? <><div className="mt-2 flex gap-2">{[true, false].map((answer) => <button key={String(answer)} disabled={busy} onClick={() => answer ? mark(index, true) : (setMissed(index), setReason(""))} aria-pressed={goal.kept === answer} className={`rounded-lg border px-3 py-1 text-sm ${goal.kept === answer ? "border-accent bg-accent text-white" : "border-stone-300"}`}><Label>{answer ? "Yes" : "No"}</Label></button>)}</div>{missed === index && <div className="mt-3"><label htmlFor={`reason-${index}`}><Label>What came in the way?</Label></label><textarea id={`reason-${index}`} value={reason} maxLength={2000} onChange={(event) => setReason(event.target.value)} className="mt-2 w-full rounded-lg border border-stone-300 p-2" /><div className="flex gap-4 text-sm text-accent"><button disabled={busy} onClick={() => mark(index, false, reason)}><Label>Save</Label></button><button disabled={busy} onClick={() => mark(index, false, "")}><Label>Skip</Label></button></div></div>}</> : <p className="mt-1 text-xs text-stone-500"><Label>Not committed</Label></p>}</div>)}</section>}
-    {latest && latest.date === istDate() && <section className="mt-8 rounded-xl border border-stone-200 bg-white p-5"><h2 className="font-medium"><Label>Tomorrow’s goals</Label></h2><p className="mt-1 text-sm text-stone-500"><Label>Edit a goal, then check it to commit.</Label></p>{draft.map((goal, index) => <div key={index} className="mt-4"><label className="sr-only" htmlFor={`goal-${index}`}>Goal {index + 1}</label><input id={`goal-${index}`} value={goal.text} maxLength={500} onChange={(event) => setDraft(draft.map((item, i) => i === index ? { ...item, text: event.target.value } : item))} className="w-full rounded-lg border border-stone-300 px-3 py-2" /><label className="mt-2 flex items-center gap-2 text-sm"><input type="checkbox" checked={goal.committed} onChange={(event) => setDraft(draft.map((item, i) => i === index ? { ...item, committed: event.target.checked } : item))} /> <Label>Commit to this for tomorrow</Label></label></div>)}<div className="mt-4 flex gap-3"><button disabled={busy} onClick={save} className="rounded-lg bg-accent px-4 py-2 text-sm text-white"><Label>Save goals</Label></button>{draft.length < 3 && <button onClick={() => setDraft([...draft, { text: "", committed: false }])} className="text-sm text-accent"><Label>Add a goal</Label></button>}</div></section>}
+    {state.entries.length > 0 && <section className="mt-8 rounded-xl border border-stone-200 bg-white p-5"><h2 className="font-medium"><Label>Did you do it?</Label></h2>{yesterdayGoals.length ? <><p className="mt-1 text-sm text-stone-500">Check each goal you completed, or choose No if you missed it.</p><div className="mt-4 space-y-3">{yesterdayGoals.map((goal) => <div key={goal.index} className="rounded-lg border border-stone-200 p-3"><div className="flex items-start gap-3"><input id={`done-${goal.index}`} type="checkbox" checked={answers[goal.index] === true} onChange={(event) => { setResultsSaved(false); setAnswers({ ...answers, [goal.index]: event.target.checked ? true : false }); }} className="mt-1 size-4 accent-accent" /><label htmlFor={`done-${goal.index}`} className="min-w-0 flex-1 text-sm">{goal.text}</label><button type="button" aria-pressed={answers[goal.index] === false} onClick={() => { setResultsSaved(false); setAnswers({ ...answers, [goal.index]: false }); }} className={`rounded-lg border px-3 py-1 text-sm ${answers[goal.index] === false ? "border-accent bg-accent text-white" : "border-stone-300"}`}><Label>No</Label></button></div>{answers[goal.index] === false && <div className="mt-3"><label htmlFor={`reason-${goal.index}`} className="text-sm"><Label>What came in the way?</Label></label><textarea id={`reason-${goal.index}`} value={reasons[goal.index] || ""} maxLength={2000} onChange={(event) => { setResultsSaved(false); setReasons({ ...reasons, [goal.index]: event.target.value }); }} className="mt-2 w-full rounded-lg border border-stone-300 p-2" /><p className="text-xs text-stone-500">Optional — leave blank to skip.</p></div>}</div>)}</div><button disabled={busy || !Object.keys(answers).length} onClick={submitResults} className="mt-4 w-full rounded-xl bg-accent px-4 py-3 font-medium text-white disabled:opacity-50">{busy ? "Saving..." : "Submit answers"}</button>{resultsSaved && <p role="status" className="mt-3 text-sm text-accent">Your answers are saved.</p>}</> : <p className="mt-3 text-sm text-stone-500">No goals were committed for today. Choose goals below for tomorrow.</p>}</section>}
+    {latest && ((latest.goal_date || latest.date) === istDate() || !latest.goals?.length) && <section className="mt-8 rounded-xl border border-stone-200 bg-white p-5"><h2 className="text-lg font-semibold"><Label>Tomorrow’s goals</Label></h2><p className="mt-1 text-sm text-stone-500">Choose what you want to work on. You can edit each goal.</p><div className="mt-4 space-y-3">{draft.map((goal, index) => <div key={index} className="flex items-start gap-3 rounded-lg border border-stone-200 p-3"><input type="checkbox" aria-label={`Commit to goal ${index + 1}`} checked={goal.committed} onChange={(event) => { setDraft(draft.map((item, i) => i === index ? { ...item, committed: event.target.checked } : item)); }} className="mt-3 size-4 accent-accent" /><label className="sr-only" htmlFor={`goal-${index}`}>Goal {index + 1}</label><input id={`goal-${index}`} value={goal.text} maxLength={500} placeholder="Add a small goal" onChange={(event) => { setDraft(draft.map((item, i) => i === index ? { ...item, text: event.target.value } : item)); }} className="min-w-0 flex-1 bg-transparent py-2 outline-none" /></div>)}</div>{draft.length < 3 && <button onClick={() => { setDraft([...draft, { text: "", committed: false }]); }} className="mt-4 text-sm text-accent">+ <Label>Add a goal</Label></button>}<button disabled={busy} onClick={save} className="mt-5 w-full rounded-xl bg-accent px-4 py-3 font-medium text-white">{busy ? "Saving..." : "Submit checklist"}</button></section>}
     {error && <p className="mt-3 text-sm text-red-700">{error}</p>}
   </>;
 }

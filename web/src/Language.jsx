@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import { safeTranslations } from "./journal";
 
 export const LanguageContext = createContext({});
 
@@ -9,6 +10,6 @@ export function Label({ children }) {
 }
 
 export function ReflectionText({ entry, field }) {
-  const translated = entry.translations?.reflection?.[field];
+  const translated = safeTranslations(entry).reflection?.[field];
   return translated ? <span>{translated}<span className="block text-sm text-stone-500">{entry[field]}</span></span> : entry[field];
 }

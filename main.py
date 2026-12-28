@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import json
 import tempfile
+import re
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -37,6 +39,38 @@ LABELS = {
     "better": "better", "same": "same", "worse": "worse", "Better": "Better", "Goal": "Goal",
 }
 
+SUPPORTED_LANGUAGES = set("as bn brx doi en gu hi kn ks kok mai ml mni mr ne od pa sa sat sd ta te ur".split())
+SCRIPT_LANGUAGES = {
+    "DEVANAGARI": {"hi", "mr", "ne", "sa", "kok", "mai", "doi", "brx"},
+    "TAMIL": {"ta"}, "TELUGU": {"te"}, "KANNADA": {"kn"},
+    "MALAYALAM": {"ml"}, "BENGALI": {"bn", "as", "mni"},
+    "GUJARATI": {"gu"}, "GURMUKHI": {"pa"}, "ORIYA": {"od"},
+    "ARABIC": {"ur", "ks", "sd"}, "OL CHIKI": {"sat"}, "MEETEI MAYEK": {"mni"},
+}
+HINGLISH_WORDS = {"hai", "hain", "hoon", "ho", "tha", "thi", "the", "mera", "meri", "mere", "maine", "mujhe", "aaj", "kal", "nahi", "nahin", "kya", "ka", "ki", "ke", "mein", "kar", "kya", "bahut", "raha", "rahi"}
+
+
+def translation_language(detected: str, transcript: str) -> str | None:
+    """Return a safe supported label language, or None when evidence conflicts."""
+    code = (detected or "").lower().split("-")[0]
+    if code not in SUPPORTED_LANGUAGES:
+        return None
+    scripts = set()
+    for char in transcript:
+        if char.isalpha():
+            name = unicodedata.name(char, "")
+            for script in SCRIPT_LANGUAGES:
+                if name.startswith(script + " "):
+                    scripts.add(script)
+    words = set(re.findall(r"[a-z]+", transcript.lower()))
+    if not scripts and len(words & HINGLISH_WORDS) >= 2:
+        return "hi-IN"
+    if scripts and any(code not in SCRIPT_LANGUAGES[script] for script in scripts):
+        return None
+    if not scripts:
+        return None
+    return f"{code}-IN" if code != "en" else None
+
 
 def translate_entry(client: Any, language: str, reflection: dict[str, str]) -> dict[str, Any]:
     if not language or language == "unknown" or language.lower().startswith("en"):
@@ -48,7 +82,7 @@ def translate_entry(client: Any, language: str, reflection: dict[str, str]) -> d
         return key, translated.translated_text
     with ThreadPoolExecutor(max_workers=4) as executor:
         translated = dict(executor.map(translate, texts.items()))
-    return {"labels": {key: translated[f"label:{key}"] for key in LABELS}, "reflection": {key: translated[f"reflection:{key}"] for key in ("better", "slipped", "tomorrow")}}
+    return {"language_code": language, "labels": {key: translated[f"label:{key}"] for key in LABELS}, "reflection": {key: translated[f"reflection:{key}"] for key in ("better", "slipped", "tomorrow")}}
 
 
 @app.exception_handler(storage.InvalidHandleError)
@@ -77,6 +111,20 @@ def today_ist() -> date:
     return datetime.now(IST).date()
 
 
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def journal_editable(entry: dict[str, Any]) -> bool:
+    try:
+        entry_date = date.fromisoformat(entry["date"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    current = now_ist()
+    start = datetime.combine(entry_date, datetime.min.time(), IST)
+    return start <= current < start + timedelta(days=1, hours=2)
+
+
 def get_entry_for_update(body: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]]:
     handle, index = body.get("handle"), body.get("entry_index")
     if not isinstance(handle, str) or type(index) is not int:
@@ -91,7 +139,12 @@ def get_entry_for_update(body: dict[str, Any]) -> tuple[str, dict[str, Any], dic
 @app.post("/goals")
 def save_goals(body: dict[str, Any]) -> dict[str, Any]:
     handle, state, entry = get_entry_for_update(body)
-    if entry.get("date") != today_ist().isoformat():
+    today = today_ist().isoformat()
+    goal_date = entry.get("goal_date", entry.get("date"))
+    # A past reflection without a checklist may seed a new plan today. Never
+    # overwrite a past checklist or its recorded results.
+    can_start_from_past = entry is state["entries"][-1] and not entry.get("goals") and entry.get("date", "") <= today
+    if goal_date != today and not can_start_from_past:
         api_error(400, "Goals can only be changed on the day of the entry.")
     goals = body.get("goals")
     if not isinstance(goals, list) or not 1 <= len(goals) <= 3:
@@ -105,6 +158,7 @@ def save_goals(body: dict[str, Any]) -> dict[str, Any]:
             api_error(400, "Committed goals need text of at most 500 characters.")
         cleaned.append({"text": text, "committed": goal["committed"], "kept": None})
     entry["goals"] = cleaned
+    entry["goal_date"] = today
     entry["committed_goal"] = cleaned[0]["text"] if cleaned[0]["committed"] else None
     storage.write_state(handle, state)
     return {"entry": entry}
@@ -113,7 +167,7 @@ def save_goals(body: dict[str, Any]) -> dict[str, Any]:
 @app.post("/goal-result")
 def save_goal_result(body: dict[str, Any]) -> dict[str, Any]:
     handle, state, entry = get_entry_for_update(body)
-    if entry.get("date") != (today_ist() - timedelta(days=1)).isoformat():
+    if entry.get("goal_date", entry.get("date")) != (today_ist() - timedelta(days=1)).isoformat():
         api_error(400, "Goals can be marked only on the following day.")
     goal_index, kept = body.get("goal_index"), body.get("kept")
     goals = entry.get("goals", [])
@@ -137,9 +191,22 @@ def save_goal_result(body: dict[str, Any]) -> dict[str, Any]:
 @app.post("/self-report")
 def save_self_report(body: dict[str, Any]) -> dict[str, Any]:
     handle, state, entry = get_entry_for_update(body)
+    if not journal_editable(entry):
+        api_error(403, "This journal is locked after 2:00 AM IST the next day.")
     rating, wish = body.get("self_rating"), body.get("wished_day", "")
     if type(rating) is not int or not 1 <= rating <= 10 or not isinstance(wish, str) or len(wish) > 2000:
         api_error(400, "Provide a rating from 1 to 10 and an optional wished day.")
+    reasons = body.get("missed_reasons")
+    if reasons is not None:
+        reports = entry.get("goal_reports", [])
+        if not isinstance(reasons, list) or len(reasons) != len(reports):
+            api_error(400, "Invalid missed-goal reasons.")
+        for report, reason in zip(reports, reasons):
+            if not isinstance(reason, str) or len(reason) > 2000 or (report.get("kept") is not False and reason):
+                api_error(400, "Invalid missed-goal reason.")
+        for report, reason in zip(reports, reasons):
+            if report.get("kept") is False:
+                report["reason"] = reason.strip()
     entry["self_rating"], entry["wished_day"] = rating, wish.strip()
     storage.write_state(handle, state)
     return {"entry": entry}
@@ -161,8 +228,9 @@ def run_entry_pipeline(audio_path: Path, profile: dict[str, str], previous_entry
         except pipeline.InvalidReflectionError:
             api_error(500, "Reflection service returned invalid JSON. Please try again.")
     comparison = pipeline.verdict(client, text, previous_entry) if previous_entry else {"verdict": None, "score": None}
-    translations = translate_entry(client, language, reflection)
-    return {"text": text, **reflection, **comparison, "language_code": language, "translations": translations, "_quotes": getattr(reflection, "quotes", {})}
+    display_language = translation_language(language, text)
+    translations = translate_entry(client, display_language, reflection) if display_language else {}
+    return {"text": text, **reflection, **comparison, "language_code": language, "display_language_code": display_language, "translations": translations, "_quotes": getattr(reflection, "quotes", {})}
 
 
 def compute_pattern(entries: list[dict[str, Any]], profile: dict[str, str]) -> str:
@@ -208,6 +276,29 @@ def save_profile(body: dict[str, Any]) -> dict[str, bool]:
     state["profile"] = {key: answers[key] for key in expected}
     storage.write_state(normalized, state)
     return {"ok": True}
+
+
+@app.post("/reset")
+def reset_history(body: dict[str, Any]) -> dict[str, Any]:
+    handle = body.get("handle")
+    if not isinstance(handle, str):
+        api_error(400, "Provide a handle.")
+    normalized = storage.sanitize_handle(handle)
+    if body.get("confirmed_once") is not True or body.get("confirmed_twice") is not True:
+        api_error(400, "Both confirmations are required to clear history.")
+    if not (storage.DATA_DIR / f"{normalized}.json").is_file():
+        api_error(404, "Handle not found.")
+    state = storage.read_state(normalized)
+    # The grounding audit also contains journal text, so remove only this
+    # handle's audit along with the history; leave the profile and others intact.
+    audit_path = storage.DATA_DIR / "grounding" / f"{normalized}.jsonl"
+    try:
+        audit_path.unlink(missing_ok=True)
+        reset_state = {"profile": state["profile"], "entries": []}
+        storage.write_state(normalized, reset_state)
+    except (OSError, RuntimeError):
+        api_error(500, "Could not clear all history. Please try again.")
+    return reset_state
 
 
 @app.post("/speak")

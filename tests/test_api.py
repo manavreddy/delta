@@ -38,6 +38,26 @@ def test_new_handle_returns_empty_state(client: TestClient):
     assert client.get("/state", params={"handle": "new-user"}).json() == {"profile": {}, "entries": []}
 
 
+def test_reset_requires_confirmations_and_only_wipes_target_history(client: TestClient):
+    profile = answers()
+    storage.write_state("maya", {"profile": profile, "entries": [{"text": "A hard day"}], "pattern": "A pattern", "pending_goal_reports": [{"goal": "Walk"}]})
+    storage.write_state("other", {"profile": answers(), "entries": [{"text": "Keep this"}]})
+    audit_dir = storage.DATA_DIR / "grounding"
+    audit_dir.mkdir()
+    (audit_dir / "maya.jsonl").write_text("private journal data", encoding="utf-8")
+    (audit_dir / "other.jsonl").write_text("keep", encoding="utf-8")
+    assert client.post("/reset", json={"handle": "maya", "confirmed_once": True}).status_code == 400
+    assert storage.read_state("maya")["entries"]
+    response = client.post("/reset", json={"handle": "maya", "confirmed_once": True, "confirmed_twice": True})
+    assert response.status_code == 200
+    assert response.json() == {"profile": profile, "entries": []}
+    assert storage.read_state("maya") == response.json()
+    assert not (audit_dir / "maya.jsonl").exists()
+    assert storage.read_state("other")["entries"][0]["text"] == "Keep this"
+    assert (audit_dir / "other.jsonl").exists()
+    assert client.post("/reset", json={"handle": "../other", "confirmed_once": True, "confirmed_twice": True}).status_code == 400
+
+
 def test_save_profile_and_fresh_browser_loads_it(client: TestClient):
     assert client.post("/profile", json={"handle": "Maya", "answers": answers()}).json() == {"ok": True}
     response = TestClient(main.app).get("/state", params={"handle": "maya"})
@@ -102,14 +122,32 @@ def test_goal_limits_and_uncommitted_suggestion(client: TestClient, monkeypatch:
     assert result.json()["entry"]["committed_goal"] is None
 
 
-def test_missed_reason_moves_to_new_entry_and_self_report(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+def test_latest_past_reflection_can_seed_tomorrows_checklist(client: TestClient, monkeypatch: pytest.MonkeyPatch):
     from datetime import date, timedelta
+    first_day = date(2026, 12, 27)
+    monkeypatch.setattr(main, "today_ist", lambda: first_day)
+    mock_pipeline(monkeypatch, ["Earlier reflection"])
+    post_entry(client)
+    monkeypatch.setattr(main, "today_ist", lambda: first_day + timedelta(days=1))
+    goals = [{"text": "A small step", "committed": True}]
+    result = client.post("/goals", json={"handle": "maya", "entry_index": 0, "goals": goals})
+    assert result.status_code == 200
+    assert result.json()["entry"]["goal_date"] == "2026-12-28"
+    assert client.post("/goal-result", json={"handle": "maya", "entry_index": 0, "goal_index": 0, "kept": True}).status_code == 400
+    monkeypatch.setattr(main, "today_ist", lambda: first_day + timedelta(days=2))
+    assert client.post("/goal-result", json={"handle": "maya", "entry_index": 0, "goal_index": 0, "kept": True}).status_code == 200
+    assert client.post("/goals", json={"handle": "maya", "entry_index": 0, "goals": goals}).status_code == 400
+
+
+def test_missed_reason_moves_to_new_entry_and_self_report(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    from datetime import date, datetime, timedelta
     day = date(2026, 12, 27)
     monkeypatch.setattr(main, "today_ist", lambda: day)
     mock_pipeline(monkeypatch, ["first", "second"])
     post_entry(client)
     client.post("/goals", json={"handle": "maya", "entry_index": 0, "goals": [{"text": "Walk", "committed": True}]})
     monkeypatch.setattr(main, "today_ist", lambda: day + timedelta(days=1))
+    monkeypatch.setattr(main, "now_ist", lambda: datetime(2026, 12, 28, 12, tzinfo=main.IST))
     assert client.post("/goal-result", json={"handle": "maya", "entry_index": 0, "goal_index": 0, "kept": False, "reason": "Rain"}).status_code == 200
     entry = post_entry(client).json()["entry"]
     assert entry["goal_reports"][0]["goal"] == "Walk"
@@ -134,3 +172,29 @@ def test_profile_update_and_translation_cache(client: TestClient):
     translated = main.translate_entry(fake, "te-IN", reflection)
     assert translated["labels"]["What came in the way?"].startswith("తెలుగు")
     assert translated["reflection"]["better"] == "తెలుగు Walk"
+
+
+def test_language_guard():
+    assert main.translation_language("hi-IN", "आज मैं gym गया") == "hi-IN"
+    assert main.translation_language("ta-IN", "aaj main gym gaya tha aur bahut accha tha") == "hi-IN"
+    assert main.translation_language("ta-IN", "आज मैं जिम गया") is None
+    assert main.translation_language("ta-IN", "I went to the gym") is None
+    assert main.translation_language("te-IN", "నేను జిమ్ వెళ్ళాను") == "te-IN"
+    assert main.translation_language("zz-IN", "आज मैं जिम गया") is None
+
+
+def test_journal_edit_deadline_and_reasons(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    from datetime import date, datetime
+    monkeypatch.setattr(main, "today_ist", lambda: date(2026, 12, 27))
+    mock_pipeline(monkeypatch, ["entry"])
+    post_entry(client)
+    state = storage.read_state("maya")
+    state["entries"][0]["goal_reports"] = [{"goal": "Walk", "kept": False, "reason": "Rain"}]
+    storage.write_state("maya", state)
+    payload = {"handle": "maya", "entry_index": 0, "self_rating": 8, "wished_day": "More rest", "missed_reasons": ["Too tired"]}
+    monkeypatch.setattr(main, "now_ist", lambda: datetime(2026, 12, 28, 1, 59, 59, tzinfo=main.IST))
+    response = client.post("/self-report", json=payload)
+    assert response.status_code == 200
+    assert response.json()["entry"]["goal_reports"][0]["reason"] == "Too tired"
+    monkeypatch.setattr(main, "now_ist", lambda: datetime(2026, 12, 28, 2, 0, tzinfo=main.IST))
+    assert client.post("/self-report", json=payload).status_code == 403
