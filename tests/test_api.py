@@ -38,6 +38,27 @@ def test_new_handle_returns_empty_state(client: TestClient):
     assert client.get("/state", params={"handle": "new-user"}).json() == {"profile": {}, "entries": []}
 
 
+def test_demo_state_and_audio_route(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "arjun").mkdir()
+    (tmp_path / "arjun" / "day1.ogg").write_bytes(b"demo audio")
+    storage.write_state("demo", {"profile": answers(), "entries": [{"text": f"day {i}"} for i in range(1, 5)]})
+    assert len(client.get("/state", params={"handle": "demo"}).json()["entries"]) == 4
+    response = client.get("/demo-audio/1")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("audio/ogg")
+    assert client.get("/demo-audio/5").status_code == 404
+
+
+def test_empty_spoken_answer_enables_fallback(client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog):
+    from types import SimpleNamespace
+    fake = SimpleNamespace(speech_to_text=SimpleNamespace(transcribe=lambda **kwargs: SimpleNamespace(transcript="")))
+    monkeypatch.setattr(main.pipeline, "client_from_environment", lambda: fake)
+    response = client.post("/transcribe-answer", files={"file": ("answer.webm", b"audio", "audio/webm")})
+    assert response.json() == {"text": "", "empty": True}
+    assert "typed fallback enabled" in caplog.text
+
+
 def test_reset_requires_confirmations_and_only_wipes_target_history(client: TestClient):
     profile = answers()
     storage.write_state("maya", {"profile": profile, "entries": [{"text": "A hard day"}], "pattern": "A pattern", "pending_goal_reports": [{"goal": "Walk"}]})

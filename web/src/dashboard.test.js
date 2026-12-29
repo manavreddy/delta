@@ -32,3 +32,15 @@ test("distractions and missed goals are not presented as helping", () => {
   assert.deepEqual(dashboard.helping.find((theme) => theme.name === "Gym"), { name: "Gym", count: 1, total: 2 });
   assert.equal(dashboard.hurting.some((theme) => theme.name === "Phone"), true);
 });
+
+test("Hindi demo themes are counted across better or same entries", () => {
+  const entries = [
+    { verdict: null, text: "डीएससी का एक क्वेश्चन भी नहीं किया। चाय पी।" },
+    { verdict: "better", text: "डी एस ए किया और चाय पी।" },
+    { verdict: "same", text: "डी एस ए किया और चाय पी।" },
+    { verdict: "better", text: "डीएससी किया और चाय पी।" },
+  ];
+  const dashboard = buildDashboard(entries);
+  assert.deepEqual(dashboard.helping.find((theme) => theme.name === "DSA"), { name: "DSA", count: 3, total: 3 });
+  assert.deepEqual(dashboard.helping.find((theme) => theme.name === "Chai"), { name: "Chai", count: 3, total: 3 });
+});

@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,23 @@ def transcribe_batch(client: SarvamAI, audio_path: Path) -> str:
     if not isinstance(transcript, str) or not transcript.strip():
         raise RuntimeError("Saaras batch output did not contain a transcript.")
     return Transcript(transcript.strip(), payload.get("language_code") or "unknown")
+
+
+def transcribe_long(client: SarvamAI, audio_path: Path) -> str:
+    """Run a Dictate job, removing its inputs and result after completion."""
+    with audio_path.open("rb") as audio:
+        created = client.dictate.jobs.create(file=audio, language_code="auto", model="dictate-v1")
+    while True:
+        time.sleep(5)
+        job = client.dictate.jobs.get(job_id=created.job_id)
+        if job.job_state in ("Completed", "Failed"):
+            break
+    try:
+        if job.job_state == "Failed":
+            raise RuntimeError("Dictate could not transcribe the recording.")
+        return Transcript(job.result.text or "", getattr(job.result, "language_code", None) or "unknown")
+    finally:
+        client.dictate.jobs.delete(job_id=created.job_id)
 
 
 def reflection(
@@ -177,10 +195,14 @@ def verdict(
 def pattern(entries: list[dict[str, Any]]) -> str:
     """Count explicit theme mentions in entry text, never model-generated claims."""
     themes = (
-        r"\bgym\b|జిమ్",
-        r"\b(?:code|coding|coded)\b|కోడింగ్",
-        r"\b(?:sleep|slept|sleeping)\b|స్లీప్",
-        r"\b(?:phone|scrolling)\b|ఫోన్",
+        r"\b(?:chai|tea)\b|चाय",
+        r"\bgym\b|జిమ్|जिम",
+        r"\bdsa\b|डी\s*एस\s*ए|डीएससी",
+        r"\bapplications?\b|एप्लीकेशन(?:्स)?|अप्लाई",
+        r"\bcricket\b|क्रिकेट",
+        r"\b(?:code|coding|coded)\b|కోడింగ్|कोडिंग",
+        r"\b(?:sleep|slept|sleeping)\b|స్లీప్|सो(?:ना|या|ई|ने)|जगा",
+        r"\b(?:phone|scrolling)\b|ఫోన్|फोन",
         r"\b(?:walk|walking|walked)\b|వాక్",
         r"\b(?:family|parents)\b|కుటుంబం",
         r"\b(?:friend|friends)\b|స్నేహితులు",

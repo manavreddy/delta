@@ -28,3 +28,25 @@ def test_pattern_counts_theme_once_per_entry_across_languages():
 
 def test_pattern_without_shared_theme():
     assert pattern([{"text": "gym"}, {"text": "sleep"}, {"text": "phone"}]) == "not enough entries yet"
+
+
+def test_hindi_tea_mentions_count_once_per_entry():
+    entries = [{"text": "चाय चाय"}, {"text": "चाय पी"}, {"text": "चाय थी"}, {"text": "चाय सिर्फ दो कप"}]
+    assert pattern(entries) == "You mention चाय in 4 of 4 entries."
+
+
+def test_long_dictation_deletes_completed_job(tmp_path, monkeypatch):
+    from scripts import pipeline
+    audio = tmp_path / "long.ogg"
+    audio.write_bytes(b"audio")
+    calls = []
+    jobs = SimpleNamespace(
+        create=lambda **kwargs: SimpleNamespace(job_id="job"),
+        get=lambda **kwargs: SimpleNamespace(job_state="Completed", result=SimpleNamespace(text="Hello", language_code="en-IN")),
+        delete=lambda **kwargs: calls.append(kwargs["job_id"]),
+    )
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _: None)
+    transcript = pipeline.transcribe_long(SimpleNamespace(dictate=SimpleNamespace(jobs=jobs)), audio)
+    assert transcript == "Hello"
+    assert transcript.language_code == "en-IN"
+    assert calls == ["job"]

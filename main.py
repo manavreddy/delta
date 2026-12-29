@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import logging
 import tempfile
 import re
 import unicodedata
@@ -15,13 +16,14 @@ from typing import Any
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 import storage
 from scripts import pipeline
 
 load_dotenv()
 app = FastAPI(title="Delta")
+logger = logging.getLogger("delta")
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 ALLOWED_AUDIO_EXTENSIONS = {".webm", ".wav", ".mp3", ".ogg"}
 LABELS = {
@@ -212,10 +214,10 @@ def save_self_report(body: dict[str, Any]) -> dict[str, Any]:
     return {"entry": entry}
 
 
-def run_entry_pipeline(audio_path: Path, profile: dict[str, str], previous_entry: dict[str, Any] | None) -> dict[str, Any]:
+def run_entry_pipeline(audio_path: Path, profile: dict[str, str], previous_entry: dict[str, Any] | None, long_entry: bool = False) -> dict[str, Any]:
     """Compose the existing pipeline functions for an API entry request."""
     client = pipeline.client_from_environment()
-    transcript = pipeline.transcribe(client, audio_path)
+    transcript = pipeline.transcribe_long(client, audio_path) if long_entry else pipeline.transcribe(client, audio_path)
     language = getattr(transcript, "language_code", "unknown")
     text = transcript.strip()
     if not text:
@@ -255,6 +257,41 @@ def speak_text(text: str) -> str:
 @app.get("/health")
 def health() -> dict[str, bool]:
     return {"ok": True}
+
+
+@app.get("/demo-audio/{day}")
+def demo_audio(day: int) -> FileResponse:
+    if day not in (1, 2, 3, 4):
+        api_error(404, "Demo recording not found.")
+    path = Path("arjun") / f"day{day}.ogg"
+    if not path.is_file():
+        api_error(404, "Demo recording not found.")
+    return FileResponse(path, media_type="audio/ogg")
+
+
+@app.post("/transcribe-answer")
+async def transcribe_answer(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Transcribe a short spoken answer without keeping the recording."""
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED_AUDIO_EXTENSIONS:
+        api_error(400, "Unsupported audio format.")
+    try:
+        audio = await file.read(10_000_001)
+        if not audio or len(audio) > 10_000_000:
+            api_error(400, "Record an answer up to 30 seconds long.")
+        import io
+        stream = io.BytesIO(audio)
+        stream.name = file.filename
+        response = pipeline.client_from_environment().speech_to_text.transcribe(
+            file=stream,
+            model="saaras:v4", mode="transcribe",
+        )
+        text = (response.transcript or "").strip()
+        if not text:
+            logger.warning("Voice answer was empty; typed fallback enabled.")
+        return {"text": text, "empty": not bool(text)}
+    finally:
+        await file.close()
 
 
 @app.get("/state")
@@ -315,7 +352,7 @@ def speak(body: dict[str, Any]) -> dict[str, str]:
 
 
 @app.post("/entry")
-async def save_entry(handle: str = Form(...), file: UploadFile = File(...)) -> dict[str, Any]:
+async def save_entry(handle: str = Form(...), file: UploadFile = File(...), long_entry: bool = Form(False)) -> dict[str, Any]:
     normalized = storage.sanitize_handle(handle)
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED_AUDIO_EXTENSIONS:
@@ -330,7 +367,7 @@ async def save_entry(handle: str = Form(...), file: UploadFile = File(...)) -> d
             api_error(422, "The audio file was empty. Please record again.")
         state = storage.read_state(normalized)
         previous_entry = state["entries"][-1] if state["entries"] else None
-        result = run_entry_pipeline(temporary_path, state["profile"], previous_entry)
+        result = run_entry_pipeline(temporary_path, state["profile"], previous_entry, long_entry=True) if long_entry else run_entry_pipeline(temporary_path, state["profile"], previous_entry)
         quotes = result.pop("_quotes", {})
         entry = {"date": today_ist().isoformat(), **result, "committed_goal": None, "self_rating": None, "wished_day": "", "goal_reports": state.pop("pending_goal_reports", [])}
         state["entries"].append(entry)
