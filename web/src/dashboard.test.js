@@ -14,33 +14,45 @@ test("missing gym or walk and focused work selects fixed fallbacks", () => {
 });
 
 test("statistics and grouped themes use stored entry and goal results", () => {
-  const entries = [{ text: "gym gym", verdict: "better", self_rating: 8, goals: [{ committed: true, kept: true }] }, { text: "gym and phone", verdict: "same", self_rating: 6 }, { text: "phone", verdict: "worse", goal_reports: [{ goal: "gym", kept: false }] }];
+  const entries = [{ text: "gym gym", verdict: "better", self_rating: 8, goals: [{ committed: true, kept: true }], themes: [{ name: "gym", direction: "helping" }, { name: "gym", direction: "helping" }] }, { text: "gym and phone", verdict: "same", self_rating: 6, themes: [{ name: "gym", direction: "helping" }] }, { text: "phone", verdict: "worse", goal_reports: [{ goal: "gym", kept: false }], themes: [{ name: "gym", direction: "hurting" }] }];
   const dashboard = buildDashboard(entries);
   assert.deepEqual([dashboard.entriesLogged, dashboard.betterDays, dashboard.goalsKept, dashboard.averageRating], [3, 1, 1, 7]);
-  assert.deepEqual(dashboard.helping.find((theme) => theme.name === "Gym"), { name: "Gym", count: 2, total: 2 });
-  assert.deepEqual(dashboard.hurting.find((theme) => theme.name === "Gym"), { name: "Gym", count: 1, total: 1 });
+  assert.deepEqual(dashboard.helping.find((theme) => theme.name === "gym"), { name: "gym", count: 2, total: 3 });
+  assert.equal(dashboard.hurting.some((theme) => theme.name === "gym"), false);
 });
 
-test("distractions and missed goals are not presented as helping", () => {
+test("contextual chai and gym decisions are counted without duplicate themes", () => {
   const entries = [
-    { verdict: "better", text: "Went to the gym but wasted time on my phone.", better: "You went to the gym.", slipped: "You scrolled on your phone." },
-    { verdict: "same", text: "I missed the gym.", slipped: "I missed the gym.", goals: [{ text: "Go to the gym", committed: true, kept: false }] },
-    { verdict: "worse", text: "My phone distracted me.", slipped: "I spent too long scrolling." },
+    { text: "Went to the gym, drank five cups of chai.", themes: [{ name: "gym", direction: "helping" }, { name: "chai", direction: "hurting" }, { name: "applications", direction: "helping" }] },
+    { text: "Gym helped; too much chai.", themes: [{ name: "gym", direction: "helping" }, { name: "chai", direction: "hurting" }, { name: "applications", direction: "hurting" }] },
+    { text: "Applications got delayed.", themes: [{ name: "applications", direction: "hurting" }, { name: "applications", direction: "hurting" }] },
   ];
   const dashboard = buildDashboard(entries);
-  assert.equal(dashboard.helping.some((theme) => theme.name === "Phone"), false);
-  assert.deepEqual(dashboard.helping.find((theme) => theme.name === "Gym"), { name: "Gym", count: 1, total: 2 });
-  assert.equal(dashboard.hurting.some((theme) => theme.name === "Phone"), true);
+  assert.deepEqual(dashboard.helping.find((theme) => theme.name === "gym"), { name: "gym", count: 2, total: 3 });
+  assert.deepEqual(dashboard.hurting.find((theme) => theme.name === "chai"), { name: "chai", count: 2, total: 3 });
+  assert.deepEqual(dashboard.hurting.find((theme) => theme.name === "applications"), { name: "applications", count: 2, total: 3 });
+  assert.equal(dashboard.helping.some((theme) => dashboard.hurting.some((other) => other.name === theme.name)), false);
 });
 
-test("Hindi demo themes are counted across better or same entries", () => {
+test("model-named transcript themes merge synonyms and drop singletons", () => {
   const entries = [
-    { verdict: null, text: "डीएससी का एक क्वेश्चन भी नहीं किया। चाय पी।" },
-    { verdict: "better", text: "डी एस ए किया और चाय पी।" },
-    { verdict: "same", text: "डी एस ए किया और चाय पी।" },
-    { verdict: "better", text: "डीएससी किया और चाय पी।" },
+    { text: "The rain made me happy, but I drank tea.", themes: [{ name: "Tea!", direction: "hurting" }, { name: "rain", direction: "helping" }, { name: "rain", direction: "helping" }, { name: "music", direction: "helping" }] },
+    { text: "I enjoyed the rain; too much चाय.", themes: [{ name: "चाय", direction: "hurting" }, { name: "rain", direction: "helping" }] },
+    { text: "No themes", themes: [{ name: "phone", direction: "hurting" }] },
   ];
   const dashboard = buildDashboard(entries);
-  assert.deepEqual(dashboard.helping.find((theme) => theme.name === "DSA"), { name: "DSA", count: 3, total: 3 });
-  assert.deepEqual(dashboard.helping.find((theme) => theme.name === "Chai"), { name: "Chai", count: 3, total: 3 });
+  assert.deepEqual(dashboard.hurting, [{ name: "chai", count: 2, total: 3 }]);
+  assert.deepEqual(dashboard.helping, [{ name: "rain", count: 2, total: 3 }]);
+});
+
+test("two-word mentions group with obvious single-word synonyms", () => {
+  const dashboard = buildDashboard([{ themes: [{ name: "played cricket", direction: "helping" }, { name: "phone stuck", direction: "hurting" }] }, { themes: [{ name: "cricket", direction: "helping" }, { name: "scrolling", direction: "hurting" }] }]);
+  assert.deepEqual(dashboard.helping, [{ name: "cricket", count: 2, total: 2 }]);
+  assert.deepEqual(dashboard.hurting, [{ name: "phone", count: 2, total: 2 }]);
+});
+
+test("single-entry and tied themes are omitted", () => {
+  const dashboard = buildDashboard([{ themes: [{ name: "chai", direction: "helping" }, { name: "phone", direction: "hurting" }] }, { themes: [{ name: "chai", direction: "hurting" }] }]);
+  assert.deepEqual(dashboard.helping, []);
+  assert.deepEqual(dashboard.hurting, []);
 });

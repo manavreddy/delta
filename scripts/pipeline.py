@@ -32,6 +32,78 @@ class InvalidReflectionError(RuntimeError):
     """Sarvam 105B did not produce Delta's required reflection JSON."""
 
 
+THEME_CACHE_VERSION = 2
+THEME_SYNONYMS = {
+    "tea": "chai", "chai": "chai", "चाय": "chai",
+    "phone": "phone", "mobile": "phone", "scrolling": "phone",
+    "apps": "applications", "application": "applications", "applications": "applications", "apply": "applications", "applied": "applications",
+    "gym": "gym", "workout": "gym", "workouts": "gym",
+    "dsa": "dsa", "coding": "dsa", "leetcode": "dsa",
+    "cricket": "cricket",
+}
+
+
+def normalize_theme_name(name: str) -> str:
+    value = unicodedata.normalize("NFC", name).lower().strip()
+    value = " ".join("".join(c for c in value if not unicodedata.category(c).startswith("P")).split())
+    if len(value.split()) > 2:
+        raise ValueError("theme name must contain one or two words")
+    value = THEME_SYNONYMS.get(value, value)
+    if " " in value:
+        matches = {THEME_SYNONYMS[word] for word in value.split() if word in THEME_SYNONYMS}
+        if len(matches) == 1:
+            value = matches.pop()
+    if len(value) > 40 or not re.fullmatch(r"[a-z]+(?: [a-z]+)?", value):
+        raise ValueError("theme name must contain one or two English words")
+    return value
+
+
+def classify_themes(client: SarvamAI, entry: dict[str, Any]) -> list[dict[str, str]]:
+    """Classify a whole entry once; validate and normalize short theme names."""
+    missed = [
+        {"goal": report.get("goal", ""), "reason": report.get("reason", "")}
+        for report in entry.get("goal_reports", []) if report.get("kept") is False
+    ]
+    prompt = {
+        "transcript": entry.get("text", ""),
+        "better": entry.get("better", ""),
+        "slipped": entry.get("slipped", ""),
+        "tomorrow": entry.get("tomorrow", ""),
+        "verdict": entry.get("verdict"),
+        "missed_goals": missed,
+        "instructions": (
+            'Return JSON only: {"themes":[{"name":"...","direction":"helping|hurting"}]}. '
+            'Choose each name from the transcript’s own words; use one or two words, in lowercase English. '
+            'Translate a transcript word into English if needed. Do not use a fixed list of names. '
+            'Judge the entire transcript in context, including Hindi and code-mixed speech. '
+            'Helping means the theme appears in better, or is positively described in a transcript whose verdict is better. '
+            'Hurting means it appears in slipped, a missed-goal reason, or is described negatively in the transcript. '
+            'A missed goal name without a reason is context, not by itself evidence of a hurting theme. '
+            'Mention alone is not positive: drinking excessive chai or wasting time on a phone is hurting. '
+            'Do not infer that a future plan happened today. Omit neutral or unclear themes. '
+            'For mixed evidence about a theme in the same entry return its more consequential direction. '
+            'Do not add explanation or properties outside the specified JSON.'
+        ),
+    }
+    response = client.chat.completions_v2(model="sarvam-105b", messages=[{"role": "user", "content": json.dumps(prompt, ensure_ascii=False)}], temperature=0.2)
+    try:
+        payload = json.loads(response.choices[0].message.content)
+        if not isinstance(payload, dict) or set(payload) != {"themes"} or not isinstance(payload["themes"], list):
+            raise ValueError("invalid theme response")
+        decisions: dict[str, str] = {}
+        for item in payload["themes"]:
+            if not isinstance(item, dict) or set(item) != {"name", "direction"} or not isinstance(item["name"], str) or not isinstance(item["direction"], str):
+                raise ValueError("invalid theme item")
+            name, direction = normalize_theme_name(item["name"]), item["direction"].strip().lower()
+            if direction not in {"helping", "hurting"}:
+                raise ValueError("unsupported direction")
+            if name not in decisions or direction == "hurting":
+                decisions[name] = direction
+        return [{"name": name, "direction": direction} for name, direction in sorted(decisions.items())]
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+        raise RuntimeError("Theme classifier returned invalid JSON or an invalid theme.") from exc
+
+
 def normalize_quote(value: str) -> str:
     return " ".join("".join(c for c in value.lower() if not unicodedata.category(c).startswith("P")).split())
 

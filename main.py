@@ -8,6 +8,7 @@ import logging
 import tempfile
 import re
 import unicodedata
+from threading import Lock
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -24,6 +25,7 @@ from scripts import pipeline
 load_dotenv()
 app = FastAPI(title="Delta")
 logger = logging.getLogger("delta")
+theme_classification_lock = Lock()
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 ALLOWED_AUDIO_EXTENSIONS = {".webm", ".wav", ".mp3", ".ogg"}
 LABELS = {
@@ -184,8 +186,11 @@ def save_goal_result(body: dict[str, Any]) -> dict[str, Any]:
     report = {"goal": goals[goal_index]["text"], "kept": kept, "reason": "" if kept else reason.strip(), "source_entry_index": body["entry_index"], "goal_index": goal_index}
     current = next((item for item in reversed(state["entries"]) if item.get("date") == today_ist().isoformat()), None)
     reports = current.setdefault("goal_reports", []) if current is not None else state.setdefault("pending_goal_reports", [])
+    previous_report = next((item for item in reports if (item.get("source_entry_index"), item.get("goal_index")) == (body["entry_index"], goal_index)), None)
     reports[:] = [item for item in reports if (item.get("source_entry_index"), item.get("goal_index")) != (body["entry_index"], goal_index)]
     reports.append(report)
+    if current is not None and previous_report != report:
+        current.pop("themes", None)
     storage.write_state(handle, state)
     return {"entry": entry}
 
@@ -208,6 +213,8 @@ def save_self_report(body: dict[str, Any]) -> dict[str, Any]:
                 api_error(400, "Invalid missed-goal reason.")
         for report, reason in zip(reports, reasons):
             if report.get("kept") is False:
+                if report.get("reason", "") != reason.strip():
+                    entry.pop("themes", None)
                 report["reason"] = reason.strip()
     entry["self_rating"], entry["wished_day"] = rating, wish.strip()
     storage.write_state(handle, state)
@@ -297,6 +304,32 @@ async def transcribe_answer(file: UploadFile = File(...)) -> dict[str, Any]:
 @app.get("/state")
 def get_state(handle: str) -> dict[str, Any]:
     return storage.read_state(handle)
+
+
+@app.post("/classify-themes")
+def classify_entry_themes(body: dict[str, Any]) -> dict[str, Any]:
+    handle = body.get("handle")
+    if not isinstance(handle, str):
+        api_error(400, "Provide a handle.")
+    normalized = storage.sanitize_handle(handle)
+    with theme_classification_lock:
+        state = storage.read_state(normalized)
+        for index, entry in enumerate(state["entries"]):
+            if entry.get("theme_version") == pipeline.THEME_CACHE_VERSION and isinstance(entry.get("themes"), list):
+                continue
+            original = json.dumps(entry, ensure_ascii=False, sort_keys=True)
+            try:
+                themes = pipeline.classify_themes(pipeline.client_from_environment(), entry)
+            except Exception:
+                api_error(502, "Could not classify entry themes. Please try again.")
+            # Re-read before writing to avoid replacing updates made during the model call.
+            state = storage.read_state(normalized)
+            if index >= len(state["entries"]) or json.dumps(state["entries"][index], ensure_ascii=False, sort_keys=True) != original:
+                api_error(409, "The entry changed while its themes were being classified. Please retry.")
+            state["entries"][index]["themes"] = themes
+            state["entries"][index]["theme_version"] = pipeline.THEME_CACHE_VERSION
+            storage.write_state(normalized, state)
+        return state
 
 
 @app.post("/profile")

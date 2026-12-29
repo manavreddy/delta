@@ -1,17 +1,23 @@
-const THEMES = [
-  ["Chai", /\b(?:chai|tea)\b|चाय/i],
-  ["DSA", /\bdsa\b|डी\s*एस\s*ए|डीएससी/i],
-  ["Applications", /\bapplications?\b|एप्लीकेशन|अप्लाई/i],
-  ["Cricket", /\bcricket\b|क्रिकेट/i],
-  ["Gym", /\bgym\b|జిమ్|जिम/i],
-  ["Walking", /\bwalk(?:ing|ed)?\b|వాక్/i],
-  ["Phone", /\bphone\b|\bscroll(?:ing|ed)?\b|ఫోన్|फोन/i],
-  ["Sleep", /\bsleep(?:ing)?\b|\bslept\b|\bmidnight\b|స్లీప్|మిడ్\s*నైట్|सो(?:ना|या|ई|ने)|जगा/i],
-  ["Work", /\bwork(?:ing|ed)?\b|\bcode\b|\bcoding\b|\bbackend\b|\bback end\b|కోడింగ్|బ్యాక్\s*ఎండ్/i],
-  ["Family", /\bfamily\b|\bparents?\b|కుటుంబం/i],
-  ["Friends", /\bfriends?\b|స్నేహితులు/i],
-  ["Rest", /\brest(?:ed|ing)?\b|\brelax(?:ed|ing)?\b/i],
-];
+const THEME_SYNONYMS = new Map([
+  ["tea", "chai"], ["chai", "chai"], ["चाय", "chai"],
+  ["phone", "phone"], ["mobile", "phone"], ["scrolling", "phone"],
+  ["apps", "applications"], ["application", "applications"], ["applications", "applications"], ["apply", "applications"], ["applied", "applications"],
+  ["gym", "gym"], ["workout", "gym"], ["workouts", "gym"],
+  ["dsa", "dsa"], ["coding", "dsa"], ["leetcode", "dsa"],
+  ["cricket", "cricket"],
+]);
+
+export function normalizeThemeName(name) {
+  if (typeof name !== "string") return "";
+  const normalized = name.normalize("NFC").toLowerCase().trim().replace(/\p{P}/gu, "").replace(/\s+/g, " ");
+  if (normalized.split(" ").length > 2) return "";
+  let canonical = THEME_SYNONYMS.get(normalized) || normalized;
+  if (canonical.includes(" ")) {
+    const matches = new Set(canonical.split(" ").filter((word) => THEME_SYNONYMS.has(word)).map((word) => THEME_SYNONYMS.get(word)));
+    if (matches.size === 1) canonical = [...matches][0];
+  }
+  return canonical.length <= 40 && /^[a-z]+(?: [a-z]+)?$/.test(canonical) ? canonical : "";
+}
 
 const TECHNIQUES = [
   { id: "phone", text: "Keep the phone in another room while working" },
@@ -20,20 +26,29 @@ const TECHNIQUES = [
   { id: "focus", text: "Pomodoro: 25 minutes on, 5 off, three rounds" },
 ];
 
-function themeCounts(entries, { helping = false } = {}) {
-  return THEMES.map(([name, expression]) => ({
-    name,
-    count: entries.filter((entry) => {
-      const missed = [...(entry.goals || []).filter((goal) => goal.kept === false).map((goal) => goal.text), ...(entry.goal_reports || []).filter((goal) => goal.kept === false).map((goal) => goal.goal)];
-      if (helping) {
-        // A better day can still contain distractions or missed goals.
-        if (name === "Phone" || expression.test([entry.slipped, ...missed].filter(Boolean).join(" "))) return false;
-        return expression.test([entry.text, entry.better].filter(Boolean).join(" "));
-      }
-      return expression.test([entry.text, entry.better, entry.slipped, ...missed].filter(Boolean).join(" "));
-    }).length,
-    total: entries.length,
-  })).filter((theme) => theme.count > 0).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+export function themeCounts(entries) {
+  const counts = new Map();
+  for (const entry of entries) {
+    const perEntry = new Map();
+    for (const theme of entry.themes || []) {
+      const name = normalizeThemeName(theme?.name);
+      if (!name || !["helping", "hurting"].includes(theme.direction)) continue;
+      if (!perEntry.has(name) || theme.direction === "hurting") perEntry.set(name, theme.direction);
+    }
+    for (const [name, direction] of perEntry) {
+      if (!counts.has(name)) counts.set(name, { helping: 0, hurting: 0 });
+      counts.get(name)[direction]++;
+    }
+  }
+  const result = { helping: [], hurting: [] };
+  for (const [name, values] of counts) {
+    // A tie has no higher-count direction, so leave it unclassified.
+    if (values.helping === values.hurting) continue;
+    const direction = values.helping > values.hurting ? "helping" : "hurting";
+    if (values[direction] >= 2) result[direction].push({ name, count: values[direction], total: entries.length });
+  }
+  for (const list of Object.values(result)) list.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  return result;
 }
 
 export function techniquesFor(entries) {
@@ -47,16 +62,15 @@ export function techniquesFor(entries) {
 }
 
 export function buildDashboard(entries) {
-  const helpful = entries.filter((entry) => entry.verdict === "better" || entry.verdict === "same");
-  const hurting = entries.filter((entry) => entry.verdict === "worse" || (entry.goals || []).some((goal) => goal.committed && goal.kept === false) || (entry.goal_reports || []).some((goal) => goal.kept === false));
+  const themes = themeCounts(entries);
   const ratings = entries.map((entry) => entry.self_rating).filter((rating) => typeof rating === "number" && rating >= 1 && rating <= 10);
   return {
     entriesLogged: entries.length,
     betterDays: entries.filter((entry) => entry.verdict === "better").length,
     goalsKept: entries.reduce((count, entry) => count + (entry.goals || []).filter((goal) => goal.committed && goal.kept === true).length, 0),
     averageRating: ratings.length ? ratings.reduce((sum, rating) => sum + rating, 0) / ratings.length : null,
-    helping: themeCounts(helpful, { helping: true }),
-    hurting: themeCounts(hurting),
+    helping: themes.helping,
+    hurting: themes.hurting,
     techniques: techniquesFor(entries),
   };
 }

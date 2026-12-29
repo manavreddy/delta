@@ -6,6 +6,7 @@ const request = async (path, options = {}) => {
 };
 
 export const getState = (handle) => request(`/state?handle=${encodeURIComponent(handle)}`);
+export const classifyThemes = (handle) => request("/classify-themes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handle }) });
 export const transcribeAnswer = (blob) => { const form = new FormData(); form.append("file", blob, "answer.webm"); return request("/transcribe-answer", { method: "POST", body: form }); };
 export const resetHistory = (handle) => request("/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handle, confirmed_once: true, confirmed_twice: true }) });
 export const saveProfile = (handle, answers) => request("/profile", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handle, answers }) });

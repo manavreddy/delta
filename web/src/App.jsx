@@ -9,7 +9,7 @@ import { journalEditable, safeTranslations, startAgain } from "./journal";
 import { buildDashboard } from "./dashboard";
 import RatingsChart from "./RatingsChart";
 import VoiceAnswer from "./VoiceAnswer";
-import { getState, resetHistory, saveEntry, saveProfile } from "./api";
+import { classifyThemes, getState, resetHistory, saveEntry, saveProfile } from "./api";
 
 const QUESTIONS = [
   ["working_on", "What are you working on right now?"],
@@ -73,13 +73,25 @@ function Home({ state, setState, goTrend, createHandle }) {
 
 function Trend({ entries, setState, goHome, onStartAgain, resetError }) {
   const [editing, setEditing] = useState(null);
+  const [themeLoading, setThemeLoading] = useState(false);
+  const [themeError, setThemeError] = useState("");
+  const [themeRetry, setThemeRetry] = useState(0);
+  useEffect(() => {
+    if (!entries.some((entry) => entry.theme_version !== 2 || !Array.isArray(entry.themes))) return;
+    let active = true;
+    setThemeLoading(true); setThemeError("");
+    classifyThemes(localStorage.getItem("delta-handle"))
+      .then((updated) => { if (active) { setThemeLoading(false); setState((old) => old.entries === entries ? updated : old); } })
+      .catch((error) => { if (active) { setThemeLoading(false); setThemeError(error.message); } });
+    return () => { active = false; };
+  }, [entries, setState, themeRetry]);
   const handle = localStorage.getItem("delta-handle");
   const latestIndex = entries.length - 1;
   const latest = entries[latestIndex];
   const data = buildDashboard(entries);
   const stats = [["Entries logged", data.entriesLogged], ["Days marked better", data.betterDays], ["Goals kept", data.goalsKept], ["Average self-rating", data.averageRating == null ? "—" : Number(data.averageRating.toFixed(1))]];
-  const themeList = (themes) => themes.length ? <ul className="mt-3 space-y-2">{themes.map((theme) => <li key={theme.name} className="flex justify-between gap-4 text-sm"><span>{theme.name}</span><span className="text-stone-500">{theme.count} of {theme.total} entries</span></li>)}</ul> : <p className="mt-3 text-sm text-stone-500">Not enough information yet.</p>;
-  return <section className="pt-12"><div className="flex justify-between"><span className="text-sm text-accent">Delta</span><button onClick={onStartAgain} className="text-sm text-accent underline">Start again</button></div><h1 className="mt-5 text-3xl font-semibold tracking-tight">Dashboard</h1>{handle && <p className="mt-1 text-sm text-stone-500">Your handle: <span className="font-medium text-stone-700">{handle}</span></p>}<RatingsChart entries={entries} />{resetError && <p role="alert" className="mt-3 text-sm text-red-700">{resetError}</p>}<button onClick={goHome} className="mt-5 w-full rounded-xl bg-accent px-4 py-3 font-medium text-white">Open today’s journal</button><div className="mt-7 grid grid-cols-2 gap-3">{stats.map(([label, value]) => <div key={label} className="rounded-xl border border-stone-200 bg-white p-4"><p className="text-2xl font-semibold">{value}</p><p className="mt-1 text-xs text-stone-500">{label}</p></div>)}</div><section className="mt-6 rounded-xl border border-stone-200 bg-white p-5"><h2 className="font-medium">What’s helping</h2>{themeList(data.helping)}</section><section className="mt-4 rounded-xl border border-stone-200 bg-white p-5"><h2 className="font-medium">What’s hurting</h2>{themeList(data.hurting)}</section><section className="mt-6"><h2 className="font-medium">Try this</h2><div className="mt-3 space-y-3">{data.techniques.length ? data.techniques.map((technique) => <article key={technique.id} className="rounded-xl border border-stone-200 bg-white p-4 text-sm">{technique.text}</article>) : <p className="text-sm text-stone-500">No suggestions yet.</p>}</div></section>{latest && journalEditable(latest.date) && <section className="mt-6"><button onClick={() => setEditing(editing === latestIndex ? null : latestIndex)} className="text-sm text-accent underline">Edit today's journal</button>{editing === latestIndex && <SelfReport entry={latest} index={latestIndex} setState={setState} editing onSaved={() => setEditing(null)} />}</section>}</section>;
+  const themeList = (themes) => themeLoading ? <p className="mt-3 text-sm text-stone-500">Understanding your entries...</p> : themes.length ? <ul className="mt-3 space-y-2">{themes.map((theme) => <li key={theme.name} className="flex justify-between gap-4 text-sm"><span>{theme.name}</span><span className="text-stone-500">{theme.count} of {theme.total} entries</span></li>)}</ul> : <p className="mt-3 text-sm text-stone-500">Not enough information yet.</p>;
+  return <section className="pt-12"><div className="flex justify-between"><span className="text-sm text-accent">Delta</span><button onClick={onStartAgain} className="text-sm text-accent underline">Start again</button></div><h1 className="mt-5 text-3xl font-semibold tracking-tight">Dashboard</h1>{handle && <p className="mt-1 text-sm text-stone-500">Your handle: <span className="font-medium text-stone-700">{handle}</span></p>}<RatingsChart entries={entries} />{resetError && <p role="alert" className="mt-3 text-sm text-red-700">{resetError}</p>}<button onClick={goHome} className="mt-5 w-full rounded-xl bg-accent px-4 py-3 font-medium text-white">Open today’s journal</button><div className="mt-7 grid grid-cols-2 gap-3">{stats.map(([label, value]) => <div key={label} className="rounded-xl border border-stone-200 bg-white p-4"><p className="text-2xl font-semibold">{value}</p><p className="mt-1 text-xs text-stone-500">{label}</p></div>)}</div>{themeError && <div role="alert" className="mt-4 text-sm text-red-700"><p>{themeError}</p><button onClick={() => setThemeRetry((value) => value + 1)} className="underline">Retry themes</button></div>}<section className="mt-6 rounded-xl border border-stone-200 bg-white p-5"><h2 className="font-medium">What’s helping</h2>{themeList(data.helping)}</section><section className="mt-4 rounded-xl border border-stone-200 bg-white p-5"><h2 className="font-medium">What’s hurting</h2>{themeList(data.hurting)}</section><section className="mt-6"><h2 className="font-medium">Try this</h2><div className="mt-3 space-y-3">{data.techniques.length ? data.techniques.map((technique) => <article key={technique.id} className="rounded-xl border border-stone-200 bg-white p-4 text-sm">{technique.text}</article>) : <p className="text-sm text-stone-500">No suggestions yet.</p>}</div></section>{latest && journalEditable(latest.date) && <section className="mt-6"><button onClick={() => setEditing(editing === latestIndex ? null : latestIndex)} className="text-sm text-accent underline">Edit today's journal</button>{editing === latestIndex && <SelfReport entry={latest} index={latestIndex} setState={setState} editing onSaved={() => setEditing(null)} />}</section>}</section>;
 }
 
 export default function App() {

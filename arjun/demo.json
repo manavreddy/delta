@@ -74,7 +74,38 @@
       "committed_goal": null,
       "self_rating": 4,
       "wished_day": "",
-      "goal_reports": []
+      "goal_reports": [],
+      "themes": [
+        {
+          "name": "applications",
+          "direction": "hurting"
+        },
+        {
+          "name": "chai",
+          "direction": "hurting"
+        },
+        {
+          "name": "dsa",
+          "direction": "hurting"
+        },
+        {
+          "name": "missed class",
+          "direction": "hurting"
+        },
+        {
+          "name": "nothing done",
+          "direction": "hurting"
+        },
+        {
+          "name": "phone",
+          "direction": "hurting"
+        },
+        {
+          "name": "wasted day",
+          "direction": "hurting"
+        }
+      ],
+      "theme_version": 2
     },
     {
       "date": "2026-12-29",
@@ -144,7 +175,26 @@
       "committed_goal": null,
       "self_rating": 6,
       "wished_day": "",
-      "goal_reports": []
+      "goal_reports": [],
+      "themes": [
+        {
+          "name": "chai",
+          "direction": "hurting"
+        },
+        {
+          "name": "cricket",
+          "direction": "helping"
+        },
+        {
+          "name": "dsa",
+          "direction": "helping"
+        },
+        {
+          "name": "phone",
+          "direction": "hurting"
+        }
+      ],
+      "theme_version": 2
     },
     {
       "date": "2026-12-29",
@@ -220,7 +270,14 @@
           "kept": false,
           "reason": "Applied to 20 already and heard nothing back. Didn't have the heart to send more."
         }
-      ]
+      ],
+      "themes": [
+        {
+          "name": "applications",
+          "direction": "hurting"
+        }
+      ],
+      "theme_version": 2
     },
     {
       "date": "2026-12-29",
@@ -290,7 +347,22 @@
       "committed_goal": null,
       "self_rating": 8,
       "wished_day": "",
-      "goal_reports": []
+      "goal_reports": [],
+      "themes": [
+        {
+          "name": "applications",
+          "direction": "helping"
+        },
+        {
+          "name": "cricket",
+          "direction": "helping"
+        },
+        {
+          "name": "slept",
+          "direction": "helping"
+        }
+      ],
+      "theme_version": 2
     }
   ],
   "pattern": "You mention चाय in 4 of 4 entries."
