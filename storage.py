@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 DATA_DIR = Path("data")
+DEMO_FIXTURE = Path(__file__).resolve().parent / "arjun" / "demo.json"
 HANDLE_RE = re.compile(r"[a-z0-9_-]{1,32}")
 EMPTY_STATE: dict[str, Any] = {"profile": {}, "entries": []}
 
@@ -32,7 +33,10 @@ def _path_for(handle: str) -> Path:
 def read_state(handle: str) -> dict[str, Any]:
     path = _path_for(handle)
     if not path.exists():
-        return {"profile": {}, "entries": []}
+        if path.stem == "demo" and DEMO_FIXTURE.is_file():
+            path = DEMO_FIXTURE
+        else:
+            return {"profile": {}, "entries": []}
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:

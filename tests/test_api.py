@@ -50,6 +50,18 @@ def test_demo_state_and_audio_route(client: TestClient, tmp_path: Path, monkeypa
     assert client.get("/demo-audio/5").status_code == 404
 
 
+def test_demo_fixture_loads_without_a_runtime_data_file(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+    fixture = tmp_path / "demo_fixture.json"
+    expected = {"profile": answers(), "entries": [{"text": f"day {day}"} for day in range(1, 5)], "pattern": "demo pattern"}
+    fixture.write_text(json.dumps(expected), encoding="utf-8")
+    monkeypatch.setattr(storage, "DEMO_FIXTURE", fixture)
+    assert client.get("/state", params={"handle": "demo"}).json() == expected
+    assert not (storage.DATA_DIR / "demo.json").exists()
+    storage.write_state("demo", {"profile": answers(), "entries": []})
+    assert client.get("/state", params={"handle": "demo"}).json()["entries"] == []
+
+
 def test_empty_spoken_answer_enables_fallback(client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog):
     from types import SimpleNamespace
     fake = SimpleNamespace(speech_to_text=SimpleNamespace(transcribe=lambda **kwargs: SimpleNamespace(transcript="")))

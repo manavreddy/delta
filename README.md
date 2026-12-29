@@ -45,6 +45,10 @@ manage tomorrow's goals. Server-side journal data lives in `data/` and is not
 committed. **Start again** keeps the handle and profile, but permanently clears
 the handle's saved history after two confirmations.
 
+Select **See a demo** on the first screen to load the included Arjun demo and
+its four recordings. The bundled example is used when no local `demo` state
+exists; personal journal data remains local to `data/`.
+
 ## API examples
 
 ```powershell
